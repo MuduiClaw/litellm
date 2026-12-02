@@ -146,8 +146,6 @@ beforeEach(() => {
   vi.mocked(getClaudeCodePluginsList).mockReset().mockResolvedValue({ plugins: [] });
   vi.mocked(skillHubPublicCall).mockReset().mockResolvedValue({ plugins: [] });
   respondWith(DEFAULT_MODELS);
-  Storage.prototype.getItem = vi.fn(() => "false");
-  Storage.prototype.setItem = vi.fn();
   Object.defineProperty(window, "location", {
     writable: true,
     value: {
