@@ -51,7 +51,7 @@ impl DatabaseUrl {
         let query = parsed.as_ref().map(Query::from_url).unwrap_or_default();
         let written = parsed.as_ref().ok().cloned();
         let tcp = Server::Tcp {
-            host: parsed.as_ref().map(host_name).unwrap_or_default(),
+            host: parsed.as_ref().ok().map(host_name).unwrap_or_default(),
             port: parsed
                 .as_ref()
                 .ok()

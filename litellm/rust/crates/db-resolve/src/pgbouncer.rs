@@ -103,18 +103,14 @@ impl fmt::Display for ConnectOptions {
     }
 }
 
-/// `url` with libpq's TLS keys written the way Prisma reads them, each CA left where the URL names it.
+/// `url` with libpq's TLS keys written the way Prisma reads them, the CA left where the URL names it.
 fn prisma_spelling(url: &str) -> String {
     let parsed = DatabaseUrl::parse(crate::WRITER_URL, url);
     let Some(unpinned) = crate::quaint::connect_options(&parsed) else {
         return url.to_owned();
     };
-    let sslcerts = unpinned
-        .root_certs
-        .iter()
-        .map(|root| root.path.clone())
-        .collect();
-    unpinned.pin(sslcerts).to_string()
+    let sslcert = unpinned.root_cert.as_ref().map(|root| root.path.clone());
+    unpinned.pin(sslcert).to_string()
 }
 
 /// The `LITELLM_PGBOUNCER_*` settings and where the supervisor keeps PgBouncer's files.

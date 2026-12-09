@@ -76,24 +76,21 @@ impl Observer for PythonEvents {
 /// reads, with each CA `sslrootcert` names handed to `resolve_root_cert(path, host, port)` first. `None` when
 /// quaint already reads the url as it is.
 #[pyfunction]
-pub(crate) fn quaint_url(
-    url: &str,
-    resolve_root_cert: &Bound<'_, PyAny>,
-) -> PyResult<Option<String>> {
-    let url = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
-    let Some(unpinned) = litellm_db_resolve::quaint::connect_options(&url) else {
-        return Ok(None);
+pub(crate) fn quaint_url(url: &str, resolve_root_cert: &Bound<'_, PyAny>) -> PyResult<String> {
+    let parsed = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
+    let Some(unpinned) = litellm_db_resolve::quaint::connect_options(&parsed) else {
+        return Ok(url.to_owned());
     };
-    let sslcerts = unpinned
-        .root_certs
-        .iter()
+    let sslcert = unpinned
+        .root_cert
+        .as_ref()
         .map(|root| {
             resolve_root_cert
                 .call1((&root.path, &root.host, root.port))?
                 .extract::<String>()
         })
-        .collect::<PyResult<Vec<String>>>()?;
-    Ok(Some(unpinned.pin(sslcerts).to_string()))
+        .transpose()?;
+    Ok(unpinned.pin(sslcert).to_string())
 }
 
 /// The url libpq, and so psycopg, connects with for the url quaint connects with. A keyword connection
