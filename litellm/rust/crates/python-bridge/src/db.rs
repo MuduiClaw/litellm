@@ -96,6 +96,15 @@ pub(crate) fn quaint_url(
     Ok(Some(unpinned.pin(sslcerts).to_string()))
 }
 
+/// The url libpq, and so psycopg, connects with for the url quaint connects with. A url quaint cannot read
+/// is passed on as written.
+#[pyfunction]
+pub(crate) fn libpq_url(url: &str) -> String {
+    let parts = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
+    litellm_db_resolve::libpq::connect_options(&parts)
+        .map_or_else(|| url.to_owned(), |options| options.to_string())
+}
+
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(ConnectOptions);

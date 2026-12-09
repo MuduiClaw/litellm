@@ -1775,10 +1775,15 @@ class TestStripPrismaQueryParams:
         assert conninfo.get("sslmode") == expected_sslmode
         assert "schema" not in conninfo
 
-    def test_empty_password_userinfo_keeps_its_separator(self) -> None:
-        url: Final = "postgresql://u:@writer/litellm"
+    def test_an_empty_password_reads_as_no_password_for_libpq(self) -> None:
+        from psycopg.conninfo import conninfo_to_dict
 
-        assert ProxyExtrasDBManager._strip_prisma_query_params(url) == url
+        conninfo: Final = conninfo_to_dict(
+            ProxyExtrasDBManager._strip_prisma_query_params("postgresql://u:@writer/litellm")
+        )
+
+        assert conninfo["user"] == "u"
+        assert not conninfo.get("password")
 
     def test_prisma_ca_sslcert_becomes_sslrootcert_with_verify_full(self):
         url = "postgresql://u:p@writer:5432/db?schema=public&sslmode=require&sslcert=/tmp/pinned.pem&sslaccept=strict"
