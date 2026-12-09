@@ -635,8 +635,8 @@ fn budgeted_endpoint() -> ConnectOptions {
         ..budgeted_endpoint()
     }
 )]
-#[case::a_socket_url_may_leave_the_host_out(
-    "postgresql://u@/proxy?host=/run/postgresql",
+#[case::a_socket_url_names_a_host_as_prisma_needs(
+    "postgresql://u@localhost/proxy?host=/run/postgresql",
     ConnectOptions {
         host: "localhost".to_owned(),
         socket: Some(PathBuf::from("/run/postgresql")),
@@ -644,7 +644,7 @@ fn budgeted_endpoint() -> ConnectOptions {
     }
 )]
 #[case::a_socket_verifies_as_if_the_server_offered_tls(
-    "postgresql://u@/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
+    "postgresql://u@localhost/proxy?host=/run/postgresql&sslaccept=strict&sslcert=/ca.pem",
     ConnectOptions {
         host: "localhost".to_owned(),
         socket: Some(PathBuf::from("/run/postgresql")),
@@ -703,6 +703,7 @@ async fn options_the_pool_cannot_send_are_reported_instead_of_failing(
 #[rstest]
 #[case::no_user("postgresql://db.internal/proxy")]
 #[case::no_host_and_no_socket("postgresql://u@/proxy")]
+#[case::a_socket_and_no_host_which_prisma_refuses("postgresql://u@/proxy?host=/run/postgresql")]
 #[tokio::test]
 async fn a_url_without_a_host_or_a_user_is_refused_by_name(#[case] url: &str) {
     let refused = interpret(WRITER_URL, url, &budgeted(2)).await.unwrap_err();
