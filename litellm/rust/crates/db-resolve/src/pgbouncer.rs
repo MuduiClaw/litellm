@@ -17,7 +17,7 @@ use url::{Url, form_urlencoded};
 use crate::{
     DatabaseUrl, Error, Overlay, PgBouncerRefusal,
     libpq::NOT_UNRESERVED,
-    source::{DEFAULT_PORT, Key, Query, host_name},
+    source::{Key, Query},
     tls::CaFile,
 };
 
@@ -28,7 +28,7 @@ const CA_NAME: &str = "server-ca.pem";
 
 /// The query keys that describe the hop to Postgres, which PgBouncer's ini carries instead. The rest
 /// describe Prisma's own pool and stay on the pooled URL.
-const POOLED_URL_DROPPED_KEYS: [Key; 11] = [
+const POOLED_URL_DROPPED_KEYS: [Key; 12] = [
     Key::Sslmode,
     Key::Sslcert,
     Key::Sslaccept,
@@ -40,6 +40,7 @@ const POOLED_URL_DROPPED_KEYS: [Key; 11] = [
     Key::Pgbouncer,
     Key::Sslrootcert,
     Key::Sslkey,
+    Key::Host,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
@@ -78,7 +79,13 @@ impl ConnectOptions {
     }
 }
 
-pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<ConnectOptions, Error> {
+pub struct Upstream {
+    pub tls: ConnectOptions,
+    pub host: String,
+    pub port: u16,
+}
+
+pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<Upstream, Error> {
     if url.query.last(Key::Sslidentity).is_some() || url.query.get(Key::Sslkey).is_some() {
         return Err(PgBouncerRefusal::ClientIdentity.into());
     }
@@ -88,7 +95,13 @@ pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<ConnectOpt
         return Err(PgBouncerRefusal::Mode(str_repr(mode)).into());
     }
     let (pool, _) = crate::resolve_endpoint(url, overlay).await?;
-    Ok(ConnectOptions::try_from(&pool)?)
+    Ok(Upstream {
+        tls: ConnectOptions::try_from(&pool)?,
+        host: pool
+            .socket
+            .map_or(pool.host, |dir| dir.to_string_lossy().into_owned()),
+        port: pool.port,
+    })
 }
 
 impl TryFrom<&PoolOptions> for ConnectOptions {
@@ -164,14 +177,13 @@ impl Plan {
         let dbname = percent_decode(written.path().trim_start_matches('/'));
         let username = percent_decode(written.username());
         let password = written.password().map(percent_decode);
-        let host = host_name(&written);
-        if host.is_empty() || username.is_empty() || dbname.is_empty() {
+        if username.is_empty() || dbname.is_empty() {
             return Err(PgBouncerRefusal::Incomplete.into());
         }
         if username == POOL_USER {
             return Err(PgBouncerRefusal::PoolUser.into());
         }
-        let tls = upstream(
+        let Upstream { tls, host, port } = upstream(
             &DatabaseUrl::parse(crate::WRITER_URL, url),
             &Overlay::python(settings.max_db_connections, None),
         )
@@ -183,10 +195,6 @@ impl Plan {
             "" => String::new(),
             options => connect_query(options)?,
         };
-        let port = written
-            .port()
-            .filter(|port| *port != 0)
-            .unwrap_or(DEFAULT_PORT);
         let upstream = [
             format!("host={}", single_quoted(&host)),
             format!("port={port}"),
@@ -419,6 +427,28 @@ mod tests {
     }
 
     #[rstest]
+    #[case::a_tcp_host(
+        "postgresql://u@db.invalid:5433/x?host=localhost",
+        "host='localhost' port=5433"
+    )]
+    #[case::a_socket_directory(
+        "postgresql://u@localhost/x?host=/run/postgresql",
+        "host='/run/postgresql' port=5432"
+    )]
+    #[tokio::test]
+    async fn a_host_parameter_names_the_server_pgbouncer_connects_to(
+        #[case] url: &str,
+        #[case] server: &str,
+    ) {
+        let plan = Plan::new(url, &defaults()).await.unwrap();
+
+        assert_eq!(
+            plan.ini().lines().nth(1),
+            Some(format!("x = {server} dbname='x' user='u'").as_str())
+        );
+    }
+
+    #[rstest]
     #[case::two_settings(
         "?options=-cstatement_timeout%3D5000%20--lock_timeout%3D10",
         " connect_query='SET statement_timeout TO ''5000''; SET lock_timeout TO ''10'''"
@@ -448,7 +478,7 @@ mod tests {
         "/x?application_name=my+app&x=a%2Bb&y=%C3%A9&w=a%2Fb&v=a+b&pgbouncer=true"
     )]
     #[case::tls_and_options_stay_with_pgbouncer(
-        "?sslmode=require&sslcert=/ca.pem&options=-c%20a%3D1&pgbouncer=true&pool_timeout=5",
+        "?sslmode=require&sslrootcert=/ca.pem&options=-c%20a%3D1&host=db&pgbouncer=true&pool_timeout=5",
         "/x?pool_timeout=5&pgbouncer=true"
     )]
     #[case::the_fragment_is_kept("?a=1#frag", "/x?a=1&pgbouncer=true#frag")]
@@ -479,7 +509,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_host("postgresql://u@/x?host=/tmp", "must carry a host")]
     #[case::no_database("postgresql://u@db/", "must carry a host")]
     #[case::no_user("postgresql://db/x", "must carry a host")]
     #[case::the_pool_user("postgresql://litellm_pgbouncer@db/x", "cannot be named")]

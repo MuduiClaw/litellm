@@ -9,7 +9,7 @@ use url::{Url, form_urlencoded};
 
 use crate::{
     source::{DEFAULT_PORT, DatabaseUrl, Key, Query, SslModeText},
-    tls::{Requested, Roots, Server, SslAccept, Tls, Verify},
+    tls::{Requested, Roots, SslAccept, Tls, Verify},
 };
 
 /// The CA file a url verifies against, and the server a host narrows it down against.
@@ -137,10 +137,7 @@ fn rewrite(url: &DatabaseUrl) -> Option<Unpinned> {
     }
     let tls = QuaintTls::from(&url.tls);
     let root_cert = tls.sslcert.as_ref().map(|path| {
-        let (host, port) = match &url.tcp {
-            Server::Tcp { host, port } => (host.clone(), *port),
-            Server::Socket(_) => (String::new(), DEFAULT_PORT),
-        };
+        let (host, port) = url.pin_target.clone();
         RootCert {
             path: path.clone(),
             host,
@@ -345,6 +342,12 @@ mod tests {
         "/b.pem",
         "db.example.com",
         5432
+    )]
+    #[case::the_host_a_host_parameter_names(
+        "postgresql://u@db.invalid:6543/litellm?host=db.example.com&sslrootcert=/b.pem",
+        "/b.pem",
+        "db.example.com",
+        6543
     )]
     #[case::the_ca_quaint_spells_wins(
         "postgresql://u@db.example.com/litellm?sslmode=verify-full&sslrootcert=/b.pem&sslcert=/operator.pem",

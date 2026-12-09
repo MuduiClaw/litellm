@@ -68,8 +68,10 @@ pub struct DatabaseUrl {
     pub(crate) written: Option<Url>,
     /// Text with a scheme that the `url` crate, and so quaint, cannot read.
     pub(crate) unreadable: bool,
-    /// The server the url's host and port name, which a probe asks whether it offers TLS.
-    pub(crate) tcp: Server,
+    /// The server a client connects to: the url's own host, or the one `?host=` names, on the url's port.
+    pub(crate) server: Server,
+    /// The host and port a CA is pinned against, the url's own host when `?host=` names a socket directory.
+    pub(crate) pin_target: (String, u16),
     pub(crate) libpq_identity: bool,
 }
 
@@ -85,15 +87,37 @@ impl DatabaseUrl {
         });
         let query = parsed.as_ref().map(Query::from_url).unwrap_or_default();
         let written = parsed.as_ref().ok().cloned();
-        let tcp = Server::Tcp {
-            host: parsed.as_ref().ok().map(host_name).unwrap_or_default(),
-            port: parsed
-                .as_ref()
-                .ok()
-                .and_then(Url::port)
-                .unwrap_or(DEFAULT_PORT),
+        let authority_host = parsed.as_ref().ok().map(host_name).unwrap_or_default();
+        let port = parsed
+            .as_ref()
+            .ok()
+            .and_then(Url::port)
+            .unwrap_or(DEFAULT_PORT);
+        let named = query.get(Key::Host).map(HostParameter::from);
+        let server = match named {
+            Some(HostParameter::Socket(path)) => Server::Socket(PathBuf::from(path)),
+            Some(HostParameter::Tcp(host)) => Server::Tcp {
+                host: host.to_owned(),
+                port,
+            },
+            _ => Server::Tcp {
+                host: authority_host.clone(),
+                port,
+            },
         };
-        let authority = parsed.and_then(|url| Authority::read(source, &url, &query));
+        let pin_target = match &server {
+            Server::Tcp { host, port } => (host.clone(), *port),
+            Server::Socket(_) => (authority_host, port),
+        };
+        let authority = parsed
+            .and_then(|url| Authority::read(source, &url, &query))
+            .and_then(|authority| match named {
+                Some(HostParameter::List) => Err(Error::Invalid {
+                    setting: format!("{source} ?{}", Key::Host),
+                    expected: crate::Expected::OneHost,
+                }),
+                _ => Ok(authority),
+            });
         let libpq_identity = libpq_identity(&query);
         Self {
             source,
@@ -103,7 +127,8 @@ impl DatabaseUrl {
             authority,
             written,
             unreadable,
-            tcp,
+            server,
+            pin_target,
         }
     }
 
@@ -119,7 +144,8 @@ impl DatabaseUrl {
         let libpq_identity = libpq_identity(&query);
         Self {
             source,
-            tcp: Server::Tcp {
+            pin_target: (authority.host.clone(), authority.port),
+            server: Server::Tcp {
                 host: authority.host.clone(),
                 port: authority.port,
             },
@@ -144,14 +170,23 @@ impl DatabaseUrl {
     pub(crate) fn authority(&self) -> Result<&Authority, Error> {
         self.authority.as_ref().map_err(Clone::clone)
     }
+}
 
-    pub(crate) fn server(&self, authority: &Authority) -> Server {
-        match self.query.get(Key::Host) {
-            Some(path) => Server::Socket(PathBuf::from(path)),
-            None => Server::Tcp {
-                host: authority.host.clone(),
-                port: authority.port,
-            },
+/// How libpq reads `?host=`: a list of hosts, a socket directory, or one TCP host.
+enum HostParameter<'a> {
+    Socket(&'a str),
+    Tcp(&'a str),
+    List,
+}
+
+impl<'a> From<&'a str> for HostParameter<'a> {
+    fn from(value: &'a str) -> Self {
+        if value.contains(',') {
+            Self::List
+        } else if value.starts_with('/') {
+            Self::Socket(value)
+        } else {
+            Self::Tcp(value)
         }
     }
 }
@@ -205,7 +240,7 @@ pub(crate) fn is_postgres(url: &Url) -> bool {
 }
 
 /// The url's host in lower case, an IPv6 address without its brackets, and empty when it names none.
-pub(crate) fn host_name(url: &Url) -> String {
+fn host_name(url: &Url) -> String {
     match url.host() {
         Some(Host::Domain(name)) => name.to_lowercase(),
         Some(Host::Ipv4(address)) => address.to_string(),
