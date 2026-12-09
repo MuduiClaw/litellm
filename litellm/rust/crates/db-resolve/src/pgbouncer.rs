@@ -9,15 +9,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use litellm_db::{ConnectOptions as PoolOptions, SslMode};
 use litellm_python_compat::{pystr, repr::str_repr};
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
 use url::{Url, form_urlencoded};
 
 use crate::{
-    DatabaseUrl, Error, PgBouncerRefusal,
+    DatabaseUrl, Error, Overlay, PgBouncerRefusal,
     libpq::NOT_UNRESERVED,
     source::{DEFAULT_PORT, Key, Query, host_name},
-    tls::{CaFile, SslAccept},
+    tls::CaFile,
 };
 
 const LISTEN_ADDR: &str = "127.0.0.1";
@@ -27,7 +28,7 @@ const CA_NAME: &str = "server-ca.pem";
 
 /// The query keys that describe the hop to Postgres, which PgBouncer's ini carries instead. The rest
 /// describe Prisma's own pool and stay on the pooled URL.
-const POOLED_URL_DROPPED_KEYS: [Key; 9] = [
+const POOLED_URL_DROPPED_KEYS: [Key; 11] = [
     Key::Sslmode,
     Key::Sslcert,
     Key::Sslaccept,
@@ -37,6 +38,8 @@ const POOLED_URL_DROPPED_KEYS: [Key; 9] = [
     Key::Gssencmode,
     Key::Options,
     Key::Pgbouncer,
+    Key::Sslrootcert,
+    Key::Sslkey,
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, strum::EnumString, strum::Display)]
@@ -64,24 +67,6 @@ impl ConnectOptions {
         Ok(Self { mode, ca_file })
     }
 
-    /// Preserve the ini that the Python planner writes for an operator URL. A url without `sslmode` prefers TLS.
-    fn from_url_settings(
-        mode: Option<&str>,
-        cert: &str,
-        accept: &str,
-    ) -> Result<Self, PgBouncerRefusal> {
-        let mode = mode.map_or(Ok(Mode::Prefer), |mode| {
-            mode.parse()
-                .map_err(|_| PgBouncerRefusal::Mode(str_repr(mode)))
-        })?;
-        let mode = match mode {
-            Mode::VerifyCa | Mode::VerifyFull => Mode::VerifyFull,
-            Mode::Require if accept.parse() == Ok(SslAccept::Strict) => Mode::VerifyFull,
-            other => other,
-        };
-        Self::new(mode, (!cert.is_empty()).then(|| CaFile(cert.into())))
-    }
-
     pub fn ca_source(&self) -> Option<&Path> {
         self.ca_file.as_ref().map(|file| file.0.as_path())
     }
@@ -90,6 +75,37 @@ impl ConnectOptions {
     pub fn with_runtime_ca(mut self, copy: &Path) -> Self {
         self.ca_file = self.ca_file.map(|_| CaFile(copy.into()));
         self
+    }
+}
+
+pub async fn upstream(url: &DatabaseUrl, overlay: &Overlay) -> Result<ConnectOptions, Error> {
+    if url.query.last(Key::Sslidentity).is_some() || url.query.get(Key::Sslkey).is_some() {
+        return Err(PgBouncerRefusal::ClientIdentity.into());
+    }
+    if let Some(mode) = url.query.get(Key::Sslmode)
+        && mode.parse::<Mode>().is_err()
+    {
+        return Err(PgBouncerRefusal::Mode(str_repr(mode)).into());
+    }
+    let (pool, _) = crate::resolve_endpoint(url, overlay).await?;
+    Ok(ConnectOptions::try_from(&pool)?)
+}
+
+impl TryFrom<&PoolOptions> for ConnectOptions {
+    type Error = PgBouncerRefusal;
+
+    fn try_from(pool: &PoolOptions) -> Result<Self, Self::Error> {
+        if pool.ssl_client.is_some() {
+            return Err(PgBouncerRefusal::ClientIdentity);
+        }
+        let mode = match pool.ssl_mode {
+            SslMode::Disable => Mode::Disable,
+            SslMode::Prefer => Mode::Prefer,
+            SslMode::Require => Mode::Require,
+            SslMode::VerifyCa => Mode::VerifyCa,
+            SslMode::VerifyFull => Mode::VerifyFull,
+        };
+        Self::new(mode, pool.ssl_root_cert.clone().map(CaFile))
     }
 }
 
@@ -103,20 +119,10 @@ impl fmt::Display for ConnectOptions {
     }
 }
 
-/// `url` with libpq's TLS keys written the way Prisma reads them, the CA left where the URL names it.
-fn prisma_spelling(url: &str) -> Result<String, Error> {
-    let parsed = DatabaseUrl::parse(crate::WRITER_URL, url);
-    let Some(unpinned) = crate::quaint::connect_options(&parsed)? else {
-        return Ok(url.to_owned());
-    };
-    let sslcert = unpinned.root_cert.as_ref().map(|root| root.path.clone());
-    Ok(unpinned.pin(sslcert).to_string())
-}
-
 /// The `LITELLM_PGBOUNCER_*` settings and where the supervisor keeps PgBouncer's files.
 pub struct Settings<'a> {
     pub port: u16,
-    pub max_db_connections: u64,
+    pub max_db_connections: u32,
     pub max_client_conn: u64,
     pub runtime_dir: &'a Path,
     pub run_as_user: Option<&'a str>,
@@ -149,8 +155,8 @@ struct Pooled {
 impl Plan {
     /// The plan for `url`. The upstream password stays out of the ini, so PgBouncer reads it from the auth
     /// file, which the supervisor can rewrite while PgBouncer runs.
-    pub fn new(url: &str, settings: &Settings<'_>) -> Result<Self, Error> {
-        let written = Url::parse(&prisma_spelling(url)?).map_err(|error| match error {
+    pub async fn new(url: &str, settings: &Settings<'_>) -> Result<Self, Error> {
+        let written = Url::parse(url).map_err(|error| match error {
             url::ParseError::EmptyHost => PgBouncerRefusal::Incomplete,
             error => PgBouncerRefusal::Url(error),
         })?;
@@ -165,15 +171,12 @@ impl Plan {
         if username == POOL_USER {
             return Err(PgBouncerRefusal::PoolUser.into());
         }
-        if query.last(Key::Sslidentity).is_some() {
-            return Err(PgBouncerRefusal::ClientIdentity.into());
-        }
+        let tls = upstream(
+            &DatabaseUrl::parse(crate::WRITER_URL, url),
+            &Overlay::python(settings.max_db_connections, None),
+        )
+        .await?;
         let value = |key: Key| query.last(key).unwrap_or_default();
-        let tls = ConnectOptions::from_url_settings(
-            query.last(Key::Sslmode),
-            value(Key::Sslcert),
-            value(Key::Sslaccept),
-        )?;
         let ca_source = tls.ca_source().map(Path::to_path_buf);
         let tls = tls.with_runtime_ca(&settings.runtime_dir.join(CA_NAME));
         let connect_query = match value(Key::Options) {
@@ -365,12 +368,14 @@ mod tests {
         }
     }
 
-    fn plan(query: &str) -> Plan {
-        Plan::new(&format!("postgresql://u@db:6543/x{query}"), &defaults()).unwrap()
+    async fn plan(query: &str) -> Plan {
+        Plan::new(&format!("postgresql://u@db:6543/x{query}"), &defaults())
+            .await
+            .unwrap()
     }
 
-    #[test]
-    fn the_ini_carries_the_upstream_tls_and_the_runtime_paths() {
+    #[tokio::test]
+    async fn the_ini_carries_the_upstream_tls_and_the_runtime_paths() {
         let settings = Settings {
             port: 7000,
             max_db_connections: 5,
@@ -382,6 +387,7 @@ mod tests {
             "postgresql://u@db:6543/x?sslmode=require&sslaccept=strict&sslcert=/ca.pem",
             &settings,
         )
+        .await
         .unwrap();
 
         assert_eq!(
@@ -396,14 +402,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::verify_full("?sslmode=verify-full&sslrootcert=/certs/ca.pem")]
-    #[case::verify_ca("?sslmode=verify-ca&sslrootcert=/certs/ca.pem")]
-    fn a_libpq_spelled_url_is_planned_like_its_prisma_spelling(#[case] query: &str) {
-        let plan = plan(query);
+    #[case::verify_full("verify-full")]
+    #[case::verify_ca("verify-ca")]
+    #[tokio::test]
+    async fn a_libpq_spelled_url_checks_what_the_native_pool_checks(#[case] mode: &str) {
+        let plan = plan(&format!("?sslmode={mode}&sslrootcert=/certs/ca.pem")).await;
 
-        assert!(plan.ini().contains(
-            "server_tls_sslmode = verify-full\nserver_tls_ca_file = /run/pgb/server-ca.pem\n"
-        ));
+        assert!(plan.ini().contains(&format!(
+            "server_tls_sslmode = {mode}\nserver_tls_ca_file = /run/pgb/server-ca.pem\n"
+        )));
         assert_eq!(plan.ca_source(), Some(Path::new("/certs/ca.pem")));
         assert!(
             plan.pooled_url(&Login::Upstream)
@@ -421,8 +428,9 @@ mod tests {
         " connect_query='SET search_path TO ''it''''s'''"
     )]
     #[case::an_empty_last_value_wins("?options=-c%20a%3D1&options=", "")]
-    fn options_become_the_connect_query(#[case] query: &str, #[case] connect_query: &str) {
-        let line = plan(query).ini().lines().nth(1).unwrap().to_owned();
+    #[tokio::test]
+    async fn options_become_the_connect_query(#[case] query: &str, #[case] connect_query: &str) {
+        let line = plan(query).await.ini().lines().nth(1).unwrap().to_owned();
 
         assert_eq!(
             line,
@@ -444,19 +452,22 @@ mod tests {
         "/x?pool_timeout=5&pgbouncer=true"
     )]
     #[case::the_fragment_is_kept("?a=1#frag", "/x?a=1&pgbouncer=true#frag")]
-    fn the_pooled_url_keeps_the_pool_settings(#[case] query: &str, #[case] tail: &str) {
+    #[tokio::test]
+    async fn the_pooled_url_keeps_the_pool_settings(#[case] query: &str, #[case] tail: &str) {
         let password = "secret";
-        let pooled = plan(query).pooled_url(&Login::Pool { password });
+        let pooled = plan(query).await.pooled_url(&Login::Pool { password });
         let login = ["litellm_pgbouncer", password].join(":");
 
         assert_eq!(pooled, format!("postgresql://{login}@127.0.0.1:6432{tail}"));
     }
 
-    #[test]
-    fn the_upstream_login_keeps_the_password_as_written() {
+    #[tokio::test]
+    async fn the_upstream_login_keeps_the_password_as_written() {
         let password = "p%2Fw+d";
         let written = ["us%40er+x", password].join(":");
-        let plan = Plan::new(&format!("postgresql://{written}@db/x"), &defaults()).unwrap();
+        let plan = Plan::new(&format!("postgresql://{written}@db/x"), &defaults())
+            .await
+            .unwrap();
         let requoted = ["us%40er%2Bx", password].join(":");
 
         assert_eq!(plan.upstream_user(), "us@er+x");
@@ -482,8 +493,10 @@ mod tests {
     #[case::an_unclosed_quote("postgresql://u@db/x?options=-c%20a%3D%27x", "cannot translate")]
     #[case::a_bad_port("postgresql://u@db:99999/x", "invalid port number")]
     #[case::a_bad_bracket("postgresql://u@[::1/x", "invalid IPv6 address")]
-    fn a_url_pgbouncer_cannot_serve_is_refused(#[case] url: &str, #[case] reason: &str) {
+    #[tokio::test]
+    async fn a_url_pgbouncer_cannot_serve_is_refused(#[case] url: &str, #[case] reason: &str) {
         let refusal = Plan::new(url, &defaults())
+            .await
             .err()
             .map(|error| error.to_string());
 

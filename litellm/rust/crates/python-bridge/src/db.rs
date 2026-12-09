@@ -1,15 +1,10 @@
 use std::{sync::Arc, time::UNIX_EPOCH};
 
 use litellm_db::{Call, ClientIdentity, ConnectOptions, Observer, Outcome, Pools, QueryEvent};
-use litellm_db_resolve::{
-    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL,
-};
+use litellm_db_resolve::{Overlay, REPLICA_URL, WRITER_URL};
 use litellm_host_python::PythonContext;
 use litellm_secret_value::SecretValue;
 use pyo3::{exceptions::PyValueError, prelude::*};
-
-/// Prisma's own default, which the pool takes when the url pins no `pool_timeout`.
-const PRISMA_POOL_TIMEOUT_SECONDS: f64 = 10.0;
 
 const HEALTH_CHECK: Call = Call {
     call_type: "health_check",
@@ -127,9 +122,10 @@ pub(crate) struct PgBouncerConfig {
 #[pyo3(signature = (url, *, port, max_db_connections, max_client_conn, runtime_dir, run_as_user, pool_password))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pgbouncer_config(
+    py: Python<'_>,
     url: &str,
     port: u16,
-    max_db_connections: u64,
+    max_db_connections: u32,
     max_client_conn: u64,
     runtime_dir: &str,
     run_as_user: Option<&str>,
@@ -144,8 +140,9 @@ pub(crate) fn pgbouncer_config(
         runtime_dir: std::path::Path::new(runtime_dir),
         run_as_user,
     };
-    let plan =
-        Plan::new(url, &settings).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let plan = py
+        .detach(|| litellm_host_python::run_isolated(Plan::new(url, &settings)))?
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     Ok(PgBouncerConfig {
         ini: plan.ini().to_owned(),
         pooled_url: plan.pooled_url(&Login::Pool {
@@ -179,18 +176,7 @@ impl DatabaseEndpoint {
         >,
     ) -> PyResult<Bound<'_, PyAny>> {
         let source = if replica { REPLICA_URL } else { WRITER_URL };
-        let overlay = Overlay {
-            limits: Limits {
-                max_connections: Rule::OverUrl(max_connections),
-                acquire_timeout: Rule::UnderUrl(Some(PRISMA_POOL_TIMEOUT_SECONDS)),
-                connect_timeout: Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
-                idle_timeout: Rule::UnderUrl(None),
-                socket_timeout: Rule::UnderUrl(None),
-            },
-            unnamed_statements: false,
-            session_timeouts: Vec::new(),
-            client_identity,
-        };
+        let overlay = Overlay::python(max_connections, client_identity);
         crate::execution::run_async_value(py, async move {
             let (endpoint, ignored) = litellm_db_resolve::interpret(source, &url, &overlay)
                 .await
