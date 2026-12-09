@@ -104,13 +104,13 @@ impl fmt::Display for ConnectOptions {
 }
 
 /// `url` with libpq's TLS keys written the way Prisma reads them, the CA left where the URL names it.
-fn prisma_spelling(url: &str) -> String {
+fn prisma_spelling(url: &str) -> Result<String, Error> {
     let parsed = DatabaseUrl::parse(crate::WRITER_URL, url);
-    let Some(unpinned) = crate::quaint::connect_options(&parsed) else {
-        return url.to_owned();
+    let Some(unpinned) = crate::quaint::connect_options(&parsed)? else {
+        return Ok(url.to_owned());
     };
     let sslcert = unpinned.root_cert.as_ref().map(|root| root.path.clone());
-    unpinned.pin(sslcert).to_string()
+    Ok(unpinned.pin(sslcert).to_string())
 }
 
 /// The `LITELLM_PGBOUNCER_*` settings and where the supervisor keeps PgBouncer's files.
@@ -150,7 +150,7 @@ impl Plan {
     /// The plan for `url`. The upstream password stays out of the ini, so PgBouncer reads it from the auth
     /// file, which the supervisor can rewrite while PgBouncer runs.
     pub fn new(url: &str, settings: &Settings<'_>) -> Result<Self, Error> {
-        let written = Url::parse(&prisma_spelling(url)).map_err(|error| match error {
+        let written = Url::parse(&prisma_spelling(url)?).map_err(|error| match error {
             url::ParseError::EmptyHost => PgBouncerRefusal::Incomplete,
             error => PgBouncerRefusal::Url(error),
         })?;

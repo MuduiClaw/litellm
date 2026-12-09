@@ -26,6 +26,15 @@ pub(crate) enum Key {
     Sslaccept,
     Sslcert,
     Sslrootcert,
+    Sslcrl,
+    Sslcrldir,
+    Sslsni,
+    SslMinProtocolVersion,
+    SslMaxProtocolVersion,
+    Sslcompression,
+    Sslnegotiation,
+    Requirepeer,
+    Sslcertmode,
     Sslkey,
     Sslpassword,
     Sslidentity,
@@ -54,6 +63,22 @@ impl Key {
         )
     }
 
+    /// TLS keys that only libpq reads.
+    pub(crate) const fn libpq_only_tls(self) -> bool {
+        matches!(
+            self,
+            Self::Sslcrl
+                | Self::Sslcrldir
+                | Self::Sslsni
+                | Self::SslMinProtocolVersion
+                | Self::SslMaxProtocolVersion
+                | Self::Sslcompression
+                | Self::Sslnegotiation
+                | Self::Requirepeer
+                | Self::Sslcertmode
+        )
+    }
+
     /// Whether libpq reads the key. It refuses a url that carries any other, so a url for a libpq client
     /// keeps only these.
     pub(crate) const fn read_by_libpq(self) -> bool {
@@ -63,6 +88,15 @@ impl Key {
             | Self::Sslcert
             | Self::Sslrootcert
             | Self::Sslkey
+            | Self::Sslcrl
+            | Self::Sslcrldir
+            | Self::Sslsni
+            | Self::SslMinProtocolVersion
+            | Self::SslMaxProtocolVersion
+            | Self::Sslcompression
+            | Self::Sslnegotiation
+            | Self::Requirepeer
+            | Self::Sslcertmode
             | Self::Sslpassword
             | Self::ConnectTimeout
             | Self::ApplicationName

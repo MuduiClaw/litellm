@@ -14,6 +14,40 @@ use crate::{
 pub(crate) const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATABASE: &str = "postgres";
 
+/// The `sslmode` values only libpq reads.
+#[derive(strum::EnumString)]
+#[strum(serialize_all = "kebab-case")]
+enum LibpqOnlyMode {
+    Allow,
+    VerifyCa,
+    VerifyFull,
+}
+
+fn keys(query: &Query) -> impl Iterator<Item = (Key, &str)> {
+    query
+        .pairs()
+        .filter_map(|(name, value)| Some((name.parse::<Key>().ok()?, value)))
+}
+
+/// Whether the query's TLS evidence is libpq's alone. Shared keys leave the dialect open.
+fn libpq_dialect(query: &Query) -> bool {
+    let libpq = keys(query).any(|(key, value)| match key {
+        Key::Sslrootcert | Key::Sslkey => true,
+        Key::Sslmode => value.parse::<LibpqOnlyMode>().is_ok(),
+        key => key.libpq_only_tls(),
+    });
+    let quaint = keys(query).any(|(key, _)| matches!(key, Key::Sslaccept | Key::Sslidentity));
+    libpq && !quaint
+}
+
+/// Verification modes and sslrootcert also occur in historical Prisma URLs with an explicit CA override.
+fn libpq_identity(query: &Query) -> bool {
+    query.get(Key::Sslkey).is_some()
+        || (libpq_dialect(query)
+            && query.get(Key::Sslcert).is_some()
+            && keys(query).any(|(key, value)| !value.is_empty() && key.libpq_only_tls()))
+}
+
 /// Parsed fields required by a database pool.
 pub(crate) struct Authority {
     pub host: String,
@@ -36,6 +70,7 @@ pub struct DatabaseUrl {
     pub(crate) unreadable: bool,
     /// The server the url's host and port name, which a probe asks whether it offers TLS.
     pub(crate) tcp: Server,
+    pub(crate) libpq_identity: bool,
 }
 
 impl DatabaseUrl {
@@ -59,9 +94,11 @@ impl DatabaseUrl {
                 .unwrap_or(DEFAULT_PORT),
         };
         let authority = parsed.and_then(|url| Authority::read(source, &url, &query));
+        let libpq_identity = libpq_identity(&query);
         Self {
             source,
-            tls: Requested::read(&query),
+            libpq_identity,
+            tls: Requested::read(&query, libpq_identity),
             query,
             authority,
             written,
@@ -79,6 +116,7 @@ impl DatabaseUrl {
     }
 
     pub(crate) fn from_fields(source: &'static str, authority: Authority, query: Query) -> Self {
+        let libpq_identity = libpq_identity(&query);
         Self {
             source,
             tcp: Server::Tcp {
@@ -86,11 +124,21 @@ impl DatabaseUrl {
                 port: authority.port,
             },
             authority: Ok(authority),
-            tls: Requested::read(&query),
+            libpq_identity,
+            tls: Requested::read(&query, libpq_identity),
             query,
             written: None,
             unreadable: false,
         }
+    }
+
+    pub(crate) fn check_identity(&self) -> Result<(), Error> {
+        if self.libpq_identity {
+            return Err(Error::LibpqIdentity {
+                setting: self.source,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn authority(&self) -> Result<&Authority, Error> {
@@ -174,7 +222,7 @@ fn percent_decode(text: &str) -> String {
 mod tests {
     use rstest::rstest;
 
-    use super::DatabaseUrl;
+    use super::{DatabaseUrl, libpq_dialect};
 
     const CLEAN: &str = "postgresql://u@db/x?sslmode=require&schema=s";
 
@@ -191,5 +239,21 @@ mod tests {
             loose.authority().unwrap().host,
             clean.authority().unwrap().host
         );
+    }
+
+    #[rstest]
+    #[case::shared("sslmode=require&sslcert=client.pem", false)]
+    #[case::shared_channel_binding("channel_binding=prefer&sslcert=ca.pem", false)]
+    #[case::libpq("sslmode=verify-ca", true)]
+    #[case::libpq_allow("sslmode=allow", true)]
+    #[case::libpq_only_key("sslcrl=crl.pem", true)]
+    #[case::quaint("sslaccept=strict", false)]
+    #[case::mixed("sslidentity=c.p12&sslrootcert=ca.pem", false)]
+    fn only_libpq_tls_evidence_marks_the_libpq_dialect(
+        #[case] query: &str,
+        #[case] expected: bool,
+    ) {
+        let url = DatabaseUrl::parse("DATABASE_URL", &format!("postgres://app@db/name?{query}"));
+        assert_eq!(libpq_dialect(&url.query), expected);
     }
 }

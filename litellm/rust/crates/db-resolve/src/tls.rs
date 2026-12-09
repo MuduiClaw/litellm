@@ -101,6 +101,14 @@ impl Pending {
 }
 
 impl Requested {
+    /// The TLS a request means without asking any server, `None` while it waits on one.
+    pub(crate) fn settled(&self) -> Option<Settled> {
+        match self {
+            Self::Tls(tls) => Some(Settled(tls.clone())),
+            Self::QuaintVerifyIfOffered(_) => None,
+        }
+    }
+
     pub(crate) fn settling(self, server: Server) -> Settling {
         match self {
             Self::Tls(tls) => Settling::Settled(Settled(tls)),
