@@ -6,5 +6,5 @@ mod tls;
 
 pub use database_url::DatabaseUrl;
 pub(crate) use database_url::{Authority, DEFAULT_PORT, host_name, is_postgres};
-pub(crate) use query::{Key, Query, SslModeText};
+pub(crate) use query::{ChannelBinding, Key, Query, SslModeText};
 pub(crate) use tls::SYSTEM_ROOTS;

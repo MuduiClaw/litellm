@@ -5,7 +5,7 @@ use litellm_python_compat::number;
 
 use crate::{
     Error, Expected, Ignored,
-    source::{DatabaseUrl, Key, Query},
+    source::{ChannelBinding, DatabaseUrl, Key, Query},
     tls::{Server, Settled},
 };
 
@@ -52,6 +52,16 @@ pub(crate) fn endpoint(
 ) -> Result<(ConnectOptions, Vec<Ignored>), Error> {
     let authority = location.authority()?;
     let query = &location.query;
+    let channel_binding = query
+        .pairs()
+        .filter(|(name, _)| name.parse() == Ok(Key::ChannelBinding))
+        .filter_map(|(_, value)| value.parse::<ChannelBinding>().ok())
+        .last();
+    if channel_binding == Some(ChannelBinding::Require) {
+        return Err(Error::ChannelBinding {
+            setting: location.source,
+        });
+    }
     let limits = &overlay.limits;
     let (ssl_mode, ssl_root_cert) = tls.ssl();
     let (options, unsent) = session_options(query, &overlay.session_timeouts);
