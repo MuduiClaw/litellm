@@ -14,7 +14,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode};
 use url::{Url, form_urlencoded};
 
 use crate::{
-    Error, PgBouncerRefusal,
+    DatabaseUrl, Error, PgBouncerRefusal,
     libpq::NOT_UNRESERVED,
     source::{DEFAULT_PORT, Key, Query, host_name},
     tls::{CaFile, SslAccept},
@@ -27,7 +27,7 @@ const CA_NAME: &str = "server-ca.pem";
 
 /// The query keys that describe the hop to Postgres, which PgBouncer's ini carries instead. The rest
 /// describe Prisma's own pool and stay on the pooled URL.
-const POOLED_URL_DROPPED_KEYS: [Key; 10] = [
+const POOLED_URL_DROPPED_KEYS: [Key; 9] = [
     Key::Sslmode,
     Key::Sslcert,
     Key::Sslaccept,
@@ -35,7 +35,6 @@ const POOLED_URL_DROPPED_KEYS: [Key; 10] = [
     Key::Sslpassword,
     Key::ChannelBinding,
     Key::Gssencmode,
-    Key::LibpqSslmode,
     Key::Options,
     Key::Pgbouncer,
 ];
@@ -104,6 +103,20 @@ impl fmt::Display for ConnectOptions {
     }
 }
 
+/// `url` with libpq's TLS keys written the way Prisma reads them, each CA left where the URL names it.
+fn prisma_spelling(url: &str) -> String {
+    let parsed = DatabaseUrl::parse(crate::WRITER_URL, url);
+    let Some(unpinned) = crate::quaint::connect_options(&parsed) else {
+        return url.to_owned();
+    };
+    let sslcerts = unpinned
+        .root_certs
+        .iter()
+        .map(|root| root.path.clone())
+        .collect();
+    unpinned.pin(sslcerts).to_string()
+}
+
 /// The `LITELLM_PGBOUNCER_*` settings and where the supervisor keeps PgBouncer's files.
 pub struct Settings<'a> {
     pub port: u16,
@@ -141,7 +154,7 @@ impl Plan {
     /// The plan for `url`. The upstream password stays out of the ini, so PgBouncer reads it from the auth
     /// file, which the supervisor can rewrite while PgBouncer runs.
     pub fn new(url: &str, settings: &Settings<'_>) -> Result<Self, Error> {
-        let written = Url::parse(url).map_err(|error| match error {
+        let written = Url::parse(&prisma_spelling(url)).map_err(|error| match error {
             url::ParseError::EmptyHost => PgBouncerRefusal::Incomplete,
             error => PgBouncerRefusal::Url(error),
         })?;
@@ -384,6 +397,22 @@ mod tests {
              server_tls_sslmode = verify-full\nserver_tls_ca_file = /server-ca.pem\nuser = nobody\n"
         );
         assert_eq!(plan.ca_source(), Some(Path::new("/ca.pem")));
+    }
+
+    #[rstest]
+    #[case::verify_full("?sslmode=verify-full&sslrootcert=/certs/ca.pem")]
+    #[case::verify_ca("?sslmode=verify-ca&sslrootcert=/certs/ca.pem")]
+    fn a_libpq_spelled_url_is_planned_like_its_prisma_spelling(#[case] query: &str) {
+        let plan = plan(query);
+
+        assert!(plan.ini().contains(
+            "server_tls_sslmode = verify-full\nserver_tls_ca_file = /run/pgb/server-ca.pem\n"
+        ));
+        assert_eq!(plan.ca_source(), Some(Path::new("/certs/ca.pem")));
+        assert!(
+            plan.pooled_url(&Login::Upstream)
+                .ends_with("@127.0.0.1:6432/x?pgbouncer=true")
+        );
     }
 
     #[rstest]
