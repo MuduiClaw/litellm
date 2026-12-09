@@ -72,6 +72,30 @@ impl Observer for PythonEvents {
     }
 }
 
+/// The url quaint, and so Prisma, connects with for `url`: libpq's TLS settings moved into the keys quaint
+/// reads, with each CA `sslrootcert` names handed to `resolve_root_cert(path, host, port)` first. `None` when
+/// quaint already reads the url as it is.
+#[pyfunction]
+pub(crate) fn quaint_url(
+    url: &str,
+    resolve_root_cert: &Bound<'_, PyAny>,
+) -> PyResult<Option<String>> {
+    let url = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
+    let Some(unpinned) = litellm_db_resolve::quaint::connect_options(&url) else {
+        return Ok(None);
+    };
+    let sslcerts = unpinned
+        .root_certs
+        .iter()
+        .map(|root| {
+            resolve_root_cert
+                .call1((&root.path, &root.host, root.port))?
+                .extract::<String>()
+        })
+        .collect::<PyResult<Vec<String>>>()?;
+    Ok(Some(unpinned.pin(sslcerts).to_string()))
+}
+
 /// The Rust pool's endpoint for the url Prisma connects with.
 #[pyclass(frozen, name = "DatabaseEndpoint")]
 pub(crate) struct DatabaseEndpoint(ConnectOptions);

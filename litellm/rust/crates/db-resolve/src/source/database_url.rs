@@ -1,4 +1,4 @@
-//! The operator's URL, including the spelling an edge writer must preserve.
+//! The operator's URL, read once for the pool and for the writers that respell it for another client.
 
 use litellm_secret_value::SecretValue;
 use percent_encoding::percent_decode_str;
@@ -29,21 +29,26 @@ pub struct DatabaseUrl {
     pub(crate) query: Query,
     pub(crate) tls: Requested,
     authority: Result<Authority, Error>,
+    /// The url a writer respells. `None` for a url assembled from fields, and for a url with credentials and
+    /// no host, which the `url` crate, and so quaint, refuses.
+    pub(crate) written: Option<Url>,
 }
 
 impl DatabaseUrl {
-    pub(crate) fn parse(source: &'static str, text: &str) -> Self {
+    pub fn parse(source: &'static str, text: &str) -> Self {
         let parsed = Url::parse(text).map_err(|error| match error {
             url::ParseError::EmptyHost => Error::Incomplete { setting: source },
             _ => Error::Url { setting: source },
         });
         let query = parsed.as_ref().map(Query::from_url).unwrap_or_default();
+        let written = parsed.as_ref().ok().cloned();
         let authority = parsed.and_then(|url| Authority::read(source, &url, &query));
         Self {
             source,
             tls: Requested::read(&query),
             query,
             authority,
+            written,
         }
     }
 
@@ -61,6 +66,7 @@ impl DatabaseUrl {
             authority: Ok(authority),
             tls: Requested::read(&query),
             query,
+            written: None,
         }
     }
 
@@ -87,12 +93,7 @@ impl Authority {
                 scheme: url.scheme().to_owned(),
             });
         }
-        let host = match url.host() {
-            Some(Host::Domain(name)) => name.to_lowercase(),
-            Some(Host::Ipv4(address)) => address.to_string(),
-            Some(Host::Ipv6(address)) => address.to_string(),
-            None => String::new(),
-        };
+        let host = host_name(url);
         let username = percent_decode(url.username());
         if (host.is_empty() && query.get(Key::Host).is_none()) || username.is_empty() {
             return Err(Error::Incomplete { setting: source });
@@ -117,6 +118,16 @@ impl Authority {
                 database
             },
         })
+    }
+}
+
+/// The url's host in lower case, an IPv6 address without its brackets, and empty when it names none.
+pub(crate) fn host_name(url: &Url) -> String {
+    match url.host() {
+        Some(Host::Domain(name)) => name.to_lowercase(),
+        Some(Host::Ipv4(address)) => address.to_string(),
+        Some(Host::Ipv6(address)) => address.to_string(),
+        None => String::new(),
     }
 }
 
