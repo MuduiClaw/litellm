@@ -32,16 +32,32 @@ pub struct DatabaseUrl {
     /// The url a writer respells. `None` for a url assembled from fields, and for a url with credentials and
     /// no host, which the `url` crate, and so quaint, refuses.
     pub(crate) written: Option<Url>,
+    /// Text with a scheme that the `url` crate, and so quaint, cannot read.
+    pub(crate) unreadable: bool,
+    /// The server the url's host and port name, which a probe asks whether it offers TLS.
+    pub(crate) tcp: Server,
 }
 
 impl DatabaseUrl {
     pub fn parse(source: &'static str, text: &str) -> Self {
-        let parsed = Url::parse(text).map_err(|error| match error {
+        let parsed = Url::parse(text);
+        let unreadable = parsed
+            .as_ref()
+            .is_err_and(|error| *error != url::ParseError::RelativeUrlWithoutBase);
+        let parsed = parsed.map_err(|error| match error {
             url::ParseError::EmptyHost => Error::Incomplete { setting: source },
             _ => Error::Url { setting: source },
         });
         let query = parsed.as_ref().map(Query::from_url).unwrap_or_default();
         let written = parsed.as_ref().ok().cloned();
+        let tcp = Server::Tcp {
+            host: parsed.as_ref().map(host_name).unwrap_or_default(),
+            port: parsed
+                .as_ref()
+                .ok()
+                .and_then(Url::port)
+                .unwrap_or(DEFAULT_PORT),
+        };
         let authority = parsed.and_then(|url| Authority::read(source, &url, &query));
         Self {
             source,
@@ -49,6 +65,8 @@ impl DatabaseUrl {
             query,
             authority,
             written,
+            unreadable,
+            tcp,
         }
     }
 
@@ -63,10 +81,15 @@ impl DatabaseUrl {
     pub(crate) fn from_fields(source: &'static str, authority: Authority, query: Query) -> Self {
         Self {
             source,
+            tcp: Server::Tcp {
+                host: authority.host.clone(),
+                port: authority.port,
+            },
             authority: Ok(authority),
             tls: Requested::read(&query),
             query,
             written: None,
+            unreadable: false,
         }
     }
 
@@ -87,7 +110,7 @@ impl DatabaseUrl {
 
 impl Authority {
     fn read(source: &'static str, url: &Url, query: &Query) -> Result<Self, Error> {
-        if !matches!(url.scheme(), "postgresql" | "postgres") {
+        if !is_postgres(url) {
             return Err(Error::Scheme {
                 setting: source,
                 scheme: url.scheme().to_owned(),
@@ -119,6 +142,18 @@ impl Authority {
             },
         })
     }
+}
+
+#[derive(strum::EnumString)]
+#[strum(serialize_all = "lowercase")]
+enum Scheme {
+    Postgresql,
+    Postgres,
+}
+
+/// Whether the url names Postgres. The `url` crate lowercases the scheme.
+pub(crate) fn is_postgres(url: &Url) -> bool {
+    url.scheme().parse::<Scheme>().is_ok()
 }
 
 /// The url's host in lower case, an IPv6 address without its brackets, and empty when it names none.

@@ -118,20 +118,12 @@ impl Requested {
 
 impl Settled {
     pub(crate) fn ssl(self) -> (SslMode, Option<PathBuf>) {
-        self.0.ssl()
-    }
-}
-
-impl Tls {
-    pub(crate) fn ssl(self) -> (SslMode, Option<PathBuf>) {
-        match self {
-            Self::Off => (SslMode::Disable, None),
-            Self::IfOffered => (SslMode::Prefer, None),
-            Self::Required(None) => (SslMode::Require, None),
-            Self::Required(Some(Verify::Chain(CaFile(file)))) => (SslMode::VerifyCa, Some(file)),
-            Self::Required(Some(Verify::ChainAndHost(roots))) => {
-                (SslMode::VerifyFull, roots.file())
-            }
+        match self.0 {
+            Tls::Off => (SslMode::Disable, None),
+            Tls::IfOffered => (SslMode::Prefer, None),
+            Tls::Required(None) => (SslMode::Require, None),
+            Tls::Required(Some(Verify::Chain(CaFile(file)))) => (SslMode::VerifyCa, Some(file)),
+            Tls::Required(Some(Verify::ChainAndHost(roots))) => (SslMode::VerifyFull, roots.file()),
         }
     }
 }

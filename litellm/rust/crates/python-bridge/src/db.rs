@@ -96,13 +96,20 @@ pub(crate) fn quaint_url(
     Ok(Some(unpinned.pin(sslcerts).to_string()))
 }
 
-/// The url libpq, and so psycopg, connects with for the url quaint connects with. A url quaint cannot read
-/// is passed on as written.
+/// The url libpq, and so psycopg, connects with for the url quaint connects with. A keyword connection
+/// string or a url of another scheme is passed on as written, and a postgres url quaint cannot read raises.
 #[pyfunction]
-pub(crate) fn libpq_url(url: &str) -> String {
-    let parts = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
-    litellm_db_resolve::libpq::connect_options(&parts)
-        .map_or_else(|| url.to_owned(), |options| options.to_string())
+pub(crate) fn libpq_url(py: Python<'_>, url: &str) -> PyResult<String> {
+    let runtime = litellm_host_python::runtime_handle()?;
+    let parsed = litellm_db_resolve::DatabaseUrl::parse(litellm_db_resolve::WRITER_URL, url);
+    let Some(unsettled) = litellm_db_resolve::libpq::connect_options(&parsed)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?
+    else {
+        return Ok(url.to_owned());
+    };
+    Ok(py
+        .detach(|| runtime.block_on(unsettled.settle()))
+        .to_string())
 }
 
 /// The in-container PgBouncer's ini, and the loopback URLs the proxy connects to it with.
