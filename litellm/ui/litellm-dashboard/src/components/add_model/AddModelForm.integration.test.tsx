@@ -19,6 +19,54 @@ import AddModelForm from "./AddModelForm";
 import { EMPTY_DECISION_CATALOG } from "@/lib/decisionModels";
 import { handleAddModelSubmit } from "./handle_add_model_submit";
 import { toast } from "@/lib/toast";
+import { registerControlPlaneProxy } from "@/lib/http/controlPlaneProxy";
+
+it("stops a multi-model submission after the selected dataplane changes", async () => {
+  const register = (dataplane: string) => {
+    const session = {
+      prefix: "/api/v1",
+      dataplane,
+      token: "test-token",
+      canRead: true,
+      canWrite: true,
+      expire: vi.fn(),
+    };
+    return registerControlPlaneProxy(session);
+  };
+  const clearEast = register("east");
+  let clearWest = () => {};
+  const create = vi.mocked(modelCreateCall).mockClear();
+  create.mockImplementationOnce(async () => {
+    clearWest = register("west");
+    return { success: true };
+  });
+  const showError = vi.spyOn(toast, "fromError");
+  const resetFields = vi.fn();
+  const refresh = vi.fn();
+  try {
+    const submitted = await handleAddModelSubmit(
+      {
+        custom_llm_provider: Providers.OpenAI,
+        model_mappings: [
+          { public_name: "first", litellm_model: "gpt-4" },
+          { public_name: "second", litellm_model: "gpt-4o" },
+        ],
+      },
+      "test-token",
+      { resetFields },
+      refresh,
+    );
+    expect(create).toHaveBeenCalledOnce();
+    expect(submitted).toBe(false);
+    expect(showError).toHaveBeenCalledWith(expect.stringContaining("dataplane changed"));
+    expect(refresh).not.toHaveBeenCalled();
+    expect(resetFields).not.toHaveBeenCalled();
+  } finally {
+    clearEast();
+    clearWest();
+    showError.mockRestore();
+  }
+});
 
 vi.mock("../molecules/models/ProviderLogo", () => ({
   ProviderLogo: ({ provider, className }: { provider: string; className?: string }) => (
