@@ -2,12 +2,13 @@ import json
 import uuid
 from typing import Final
 
-from integration._support.client import Gateway, Scenario
+from integration._support.client import JSON_OBJECT, Gateway, Scenario, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.wire import Reply, Request, wire_server
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 _REDACTED: Final = "REDACTED_BY_LITELM"
+_COLD_OPENAPI_SECONDS: Final = 120
 
 
 class _AgentRead(BaseModel):
@@ -17,6 +18,9 @@ class _AgentRead(BaseModel):
     agent_name: str
     litellm_params: dict[str, JsonValue] | None
     static_headers: dict[str, str] | None
+
+
+_AGENT_READS: Final = TypeAdapter(list[_AgentRead])
 
 
 def _peer_card(url: str, name: str) -> dict[str, JsonValue]:
@@ -45,8 +49,9 @@ def _register_agent(gateway: Gateway, scenario: Scenario, name: str, url: str, s
         },
     )
     assert created.status_code == 200, created.text
-    assert secret not in json.dumps(created.json()["litellm_params"]), created.text
-    identity: Final = created.json()["agent_id"]
+    body: Final = JSON_OBJECT.validate_json(created.content)
+    assert secret not in json.dumps(body["litellm_params"]), created.text
+    identity: Final = string_value(body["agent_id"])
 
     def cleanup() -> None:
         deleted: Final = gateway.request("DELETE", f"/v1/agents/{identity}")
@@ -66,7 +71,7 @@ def test_agent_reads_redact_credentials_filter_by_key_permission_and_keep_the_st
     def upstream(request: Request) -> Reply:
         if request.method == "GET":
             return Reply(body=json.dumps(_peer_card(wire.url, marker)).encode())
-        body: Final = json.loads(request.body)
+        body: Final = JSON_OBJECT.validate_json(request.body)
         return Reply(
             body=json.dumps(
                 {
@@ -94,7 +99,7 @@ def test_agent_reads_redact_credentials_filter_by_key_permission_and_keep_the_st
         assert secret not in listed.text, listed.text
         assert [
             (agent.agent_id, agent.litellm_params, agent.static_headers)
-            for agent in map(_AgentRead.model_validate, listed.json())
+            for agent in _AGENT_READS.validate_json(listed.content)
         ] == [(visible, redacted_params, None)], listed.text
 
         fetched: Final = gateway.client.get(f"/v1/agents/{visible}", headers={"Authorization": f"Bearer {restricted}"})
@@ -114,7 +119,7 @@ def test_agent_reads_redact_credentials_filter_by_key_permission_and_keep_the_st
         assert admin_list.status_code == 200, admin_list.text
         admin_rows: Final = {
             agent.agent_id: agent.litellm_params
-            for agent in map(_AgentRead.model_validate, admin_list.json())
+            for agent in _AGENT_READS.validate_json(admin_list.content)
             if agent.agent_id in (visible, hidden)
         }
         assert admin_rows == {visible: redacted_params, hidden: redacted_params}, admin_list.text
@@ -145,3 +150,82 @@ def test_agent_reads_redact_credentials_filter_by_key_permission_and_keep_the_st
         assert invoked.json()["result"]["parts"] == [{"kind": "text", "text": "authorized"}], invoked.text
         posts: Final = tuple(item for item in wire.drain() if item.method == "POST")
         assert [post.headers["authorization"] for post in posts] == [f"Bearer {secret}"], posts
+
+
+def test_admin_agent_lifecycle_keeps_identity_across_put_and_patch(gateway: Gateway) -> None:
+    name: Final = "agent-contract-" + uuid.uuid4().hex
+    card: Final = _peer_card("https://example.invalid", name)
+    with gateway.scenario() as scenario:
+        team_id: Final = scenario.team()
+        team_key: Final = scenario.key(team_id=team_id)
+        create: Final = {"agent_name": name, "agent_card_params": card, "rpm_limit": 10}
+        denied: Final = gateway.request("POST", "/v1/agents", create, key=team_key)
+        assert denied.status_code == 403, denied.text
+
+        created: Final = gateway.post("/v1/agents", create)
+        agent_id: Final = string_value(created["agent_id"])
+        path: Final = f"/v1/agents/{agent_id}"
+
+        def cleanup() -> None:
+            response: Final = gateway.request("DELETE", path)
+            assert response.status_code in (200, 404), response.text
+
+        scenario.cleanups.callback(cleanup)
+        assert (created["agent_name"], created["rpm_limit"]) == (name, 10)
+
+        duplicate: Final = gateway.request("POST", "/v1/agents", create)
+        assert duplicate.status_code == 400, duplicate.text
+
+        replaced_card: Final = {**card, "description": "Replaced by PUT"}
+        replaced: Final = gateway.request("PUT", path, {"agent_name": name, "agent_card_params": replaced_card})
+        assert replaced.status_code == 200, replaced.text
+        after_replace: Final = gateway.get(path)
+        assert object_value(after_replace["agent_card_params"])["description"] == replaced_card["description"]
+
+        unnamed_put: Final = gateway.request("PUT", path, {"tpm_limit": 500})
+        assert unnamed_put.status_code == 422, unnamed_put.text
+        partial_put: Final = gateway.request("PUT", path, {"agent_name": name, "tpm_limit": 500})
+        assert partial_put.status_code == 200, partial_put.text
+        after_put: Final = gateway.get(path)
+        assert (after_put["rpm_limit"], after_put["tpm_limit"]) == (10, 500), after_put
+
+        patched_card: Final = {**card, "description": "Updated by Terraform"}
+        patched: Final = gateway.request("PATCH", path, {"agent_name": name, "agent_card_params": patched_card})
+        assert patched.status_code == 200, patched.text
+        after_card_patch: Final = gateway.get(path)
+        assert object_value(after_card_patch["agent_card_params"])["description"] == patched_card["description"]
+
+        rate_patch: Final = gateway.request("PATCH", path, {"rpm_limit": 20})
+        assert rate_patch.status_code == 200, rate_patch.text
+
+        fetched: Final = gateway.get(path)
+        assert (fetched["agent_id"], fetched["agent_name"], fetched["rpm_limit"], fetched["tpm_limit"]) == (
+            agent_id,
+            name,
+            20,
+            500,
+        )
+        assert object_value(fetched["agent_card_params"])["description"] == patched_card["description"]
+
+        deleted: Final = gateway.request("DELETE", path)
+        assert (deleted.status_code, deleted.json()) == (200, {"message": f"Agent {agent_id} deleted successfully"})
+        assert gateway.rows('SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE agent_id = %s', (agent_id,)) == []
+        missing: Final = gateway.request("GET", path)
+        assert missing.status_code == 404, missing.text
+
+
+def test_shipping_proxy_does_not_mount_change_requests(gateway: Gateway) -> None:
+    schema: Final = gateway.client.get(
+        "/openapi.json", headers={"Authorization": f"Bearer {gateway.key}"}, timeout=_COLD_OPENAPI_SECONDS
+    )
+    assert schema.status_code == 200, schema.text
+    paths: Final = object_value(JSON_OBJECT.validate_json(schema.content)["paths"])
+    assert "/v1/agents" in paths
+    assert not any(path.startswith("/v1/change_requests") for path in paths), paths.keys()
+
+    for method, response in (
+        ("GET", gateway.request("GET", "/v1/change_requests")),
+        ("POST", gateway.request("POST", "/v1/change_requests")),
+    ):
+        assert response.status_code == 404, (method, response.text)
+        assert JSON_OBJECT.validate_json(response.content) == {"detail": "Not Found"}, method
