@@ -17,7 +17,7 @@ use url::{Url, form_urlencoded};
 use crate::{
     DatabaseUrl, Error, Overlay, PgBouncerRefusal,
     libpq::NOT_UNRESERVED,
-    source::{Key, Query},
+    source::{Key, Options, Query},
     tls::CaFile,
 };
 
@@ -332,14 +332,10 @@ impl fmt::Display for Ini<'_> {
 /// PgBouncer refuses most `-c` settings in a client's `options`, so each new server connection runs them as
 /// `SET` statements instead. Every client shares them, as every client shared the one `DATABASE_URL`.
 fn connect_query(options: &str) -> Result<String, PgBouncerRefusal> {
-    let settings = shlex::split(options)
-        .and_then(|tokens| {
-            crate::endpoint::fold(&tokens)
-                .iter()
-                .map(|token| crate::endpoint::setting(token))
-                .collect::<Option<Vec<_>>>()
-        })
-        .ok_or_else(|| PgBouncerRefusal::Options(str_repr(options)))?;
+    let Options { settings, unsent } = Options::read(options);
+    if !unsent.is_empty() {
+        return Err(PgBouncerRefusal::Options(str_repr(options)));
+    }
     Ok(settings
         .iter()
         .map(|(name, value)| {
@@ -453,9 +449,21 @@ mod tests {
         "?options=-cstatement_timeout%3D5000%20--lock_timeout%3D10",
         " connect_query='SET statement_timeout TO ''5000''; SET lock_timeout TO ''10'''"
     )]
-    #[case::a_quote_in_a_value(
+    #[case::quotes_stay_in_the_value(
         "?options=-c%20search_path%3D%22it%27s%22",
-        " connect_query='SET search_path TO ''it''''s'''"
+        " connect_query='SET search_path TO ''\"it''''s\"'''"
+    )]
+    #[case::an_unclosed_quote_is_an_ordinary_character(
+        "?options=-c%20a%3D%27x",
+        " connect_query='SET a TO ''''''x'''"
+    )]
+    #[case::a_backslash_keeps_a_space_in_the_value(
+        "?options=-c%20search_path%3Da%5C%20b",
+        " connect_query='SET search_path TO ''a b'''"
+    )]
+    #[case::a_dash_in_a_name_is_an_underscore(
+        "?options=--lock-timeout%3D10",
+        " connect_query='SET lock_timeout TO ''10'''"
     )]
     #[case::an_empty_last_value_wins("?options=-c%20a%3D1&options=", "")]
     #[tokio::test]
@@ -519,7 +527,10 @@ mod tests {
         "names no CA bundle"
     )]
     #[case::an_option_that_is_not_a_setting("postgresql://u@db/x?options=foo", "cannot translate")]
-    #[case::an_unclosed_quote("postgresql://u@db/x?options=-c%20a%3D%27x", "cannot translate")]
+    #[case::a_flag_whose_value_is_not_a_setting(
+        "postgresql://u@db/x?options=-c%20-c%20a%3D1",
+        "cannot translate"
+    )]
     #[case::a_bad_port("postgresql://u@db:99999/x", "invalid port number")]
     #[case::a_bad_bracket("postgresql://u@[::1/x", "invalid IPv6 address")]
     #[tokio::test]

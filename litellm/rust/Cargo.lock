@@ -4196,7 +4196,6 @@ dependencies = [
  "litellm-secrets",
  "percent-encoding",
  "rstest",
- "shlex 2.0.1",
  "strum",
  "thiserror 2.0.21",
  "tokio",
