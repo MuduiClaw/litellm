@@ -545,6 +545,7 @@ _OAUTH_STATE_REDIS_COOKIE_PREFIX: Final = "redis:"
 _OAUTH_STATE_REDIS_COOKIE_SEPARATOR: Final = "."
 _OAUTH_STATE_REDIS_VALUE_PREFIX: Final = "redis_v1:"
 _OAUTH_STATE_REDIS_MAX_BYTES: Final = 128 * 1024
+_CALLBACK_REDIRECT_URL_WARN_BYTES: Final = 8 * 1024
 
 
 def _oauth_state_cookie_name(relay_state: str) -> str:
@@ -678,6 +679,12 @@ def _unseal_oauth_state_from_redis(stored: str) -> str | None:
 async def _stash_oauth_state_in_redis(relay_state: str, encoded_state: str) -> str | None:
     redis_cache: Final = _oauth_state_redis_cache()
     if redis_cache is None:
+        verbose_logger.warning(
+            "mcp oauth state: oversized state does not fit in a %d-byte browser cookie and no Redis client is configured "
+            "(configure general_settings.coordination_redis, a Redis litellm_settings.cache, or REDIS_* env vars); "
+            "falling back to cookie",
+            _BROWSER_COOKIE_BYTES,
+        )
         return None
     sealed_for_redis: Final = _seal_oauth_state_for_redis(encoded_state)
     sealed_bytes: Final = len(sealed_for_redis.encode())
@@ -704,6 +711,11 @@ async def _stash_oauth_state_in_redis(relay_state: str, encoded_state: str) -> s
     if not written:
         verbose_logger.warning("mcp oauth state: redis write returned no confirmation, falling back to cookie")
         return None
+    verbose_logger.info(
+        "mcp oauth state: stored %d-byte sealed state in Redis (ttl=%ds)",
+        sealed_bytes,
+        _OAUTH_STATE_COOKIE_TTL_SECONDS,
+    )
     return f"{_OAUTH_STATE_REDIS_COOKIE_PREFIX}{browser_nonce}{_OAUTH_STATE_REDIS_COOKIE_SEPARATOR}{signature}"
 
 
@@ -3180,6 +3192,16 @@ async def callback(
         )
         params = {"code": returned_code, "state": original_state}
         complete_returned_url = _append_query_params(redirect_uri, params)
+        redirect_url_bytes: Final = len(complete_returned_url.encode())
+        if redirect_url_bytes > _CALLBACK_REDIRECT_URL_WARN_BYTES:
+            scope_count: Final = len(managed_scope.split()) if isinstance(managed_scope, str) else 0
+            verbose_logger.warning(
+                "mcp oauth callback: redirect URL is %d bytes (%d scopes), exceeding %d bytes; "
+                "reverse proxies with tight URI or header limits (for example nginx large_client_header_buffers) may reject it",
+                redirect_url_bytes,
+                scope_count,
+                _CALLBACK_REDIRECT_URL_WARN_BYTES,
+            )
         response = RedirectResponse(url=complete_returned_url, status_code=302)
         _clear_oauth_state_cookie(response, request, state)
         return response
