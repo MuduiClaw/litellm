@@ -14,7 +14,7 @@ use crate::{
 
 /// Every byte RFC 3986 does not call unreserved. libpq percent-decodes a url's credentials and query values
 /// and reads `+` as itself, so they are encoded with this set.
-const NOT_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+pub(crate) const NOT_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')

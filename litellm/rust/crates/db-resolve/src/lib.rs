@@ -15,7 +15,7 @@ use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
 pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
-pub use error::{Error, Expected};
+pub use error::{Error, Expected, PgBouncerRefusal};
 pub use location::{REPLICA_URL, WRITER_URL};
 
 use settings::PoolSettings;
